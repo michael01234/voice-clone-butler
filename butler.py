@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-butler.py — 訓練克隆聲音管家（SPEC v1.3：雙引擎＋採樣透傳＋②甲裁口徑）
+butler.py — 訓練克隆聲音管家（SPEC v1.4：雙引擎＋採樣透傳＋②甲裁口徑＋組裝交付）
 
 Z220 宿主機（fnOS，Debian 系，Python 3.11，僅標準庫）常駐小管家服務：
 接收任務單 → GPU 租戶輪換與生成 → 自動量測 → 出件自查（三級漏斗）→ 成品與報告回傳。
@@ -73,8 +73,14 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 STATUS_QUEUED, STATUS_RUNNING = "queued", "running"
 STATUS_DONE, STATUS_FAILED = "done", "failed"
 FILE_TYPES = {".wav": "audio/wav",
+              ".mp3": "audio/mpeg",
               ".json": "application/json; charset=utf-8",
               ".txt": "text/plain; charset=utf-8"}
+KIND_GENERATION = "generation"                      # 任務單種類：生成（缺省，v1.3 行為逐字不變）
+KIND_ASSEMBLE = "assemble"                          # 任務單種類：組裝交付（v1.4，§12）
+GAP_S_DEFAULT, GAP_S_MIN, GAP_S_MAX = 1.2, 0.0, 5.0  # 組裝段間靜音秒數：默認與範圍（§12）
+ASSEMBLE_TOTAL_MAX_S = 3600                         # 組裝全本總長上限（秒，以幀數計，§12）
+ASSEMBLE_PICKS_MAX = 512                            # 組裝 picks 項數上限（受理成本封頂，v1.4 審計 F5）
 
 # ------------------------------------------------------------------ 服務日誌
 _LOG_LOCK = threading.Lock()
@@ -225,10 +231,73 @@ def _resolve_cos_ref(ref):
             return path
     return None
 
+def _validate_assemble_payload(data):
+    """§12 組裝單校驗：picks 非空陣列；逐項 segment 為段號字串、source_job 為
+    來源 job id、file 沿用裸檔名判準、ear_verified 必須恰為布林 True
+    （§7 人耳驗散件硬閘的受理期機器執行：缺失／False／非布林一律拒收並
+    指明哪一項）。受理期即驗 source_job 目錄與每件實檔存在，缺一拒收。
+    gap_s 選填默認 1.2、範圍 0–5、須數值。回傳正規化 spec。"""
+    gap_s = data.get("gap_s", GAP_S_DEFAULT)
+    if isinstance(gap_s, bool) or not isinstance(gap_s, (int, float)):
+        raise JobValidationError("gap_s 必須是數字（段間靜音秒數）")
+    if not (GAP_S_MIN <= gap_s <= GAP_S_MAX):
+        raise JobValidationError("gap_s 超出 0–5，拒收")
+    gap_s = float(gap_s)
+
+    picks = data.get("picks")
+    if not isinstance(picks, list) or not picks:
+        raise JobValidationError(
+            "picks 必須是非空陣列 [{segment, source_job, file, ear_verified}]")
+    if len(picks) > ASSEMBLE_PICKS_MAX:
+        raise JobValidationError(
+            "picks 項數 %d 超過上限 %d，拒收" % (len(picks), ASSEMBLE_PICKS_MAX))
+    normalized = []
+    for index, pick in enumerate(picks):
+        where = "picks[%d]" % index
+        if not isinstance(pick, dict):
+            raise JobValidationError(
+                "%s 必須是 {segment, source_job, file, ear_verified} 對象" % where)
+        segment = pick.get("segment")
+        if not isinstance(segment, str) or not segment.strip():
+            raise JobValidationError("%s.segment 必須是非空字串（段號）" % where)
+        source_job = pick.get("source_job")
+        if not isinstance(source_job, str) or not source_job:
+            raise JobValidationError("%s.source_job 必須是來源 job id 字串" % where)
+        if ("/" in source_job or "\\" in source_job or "\x00" in source_job
+                or source_job in (".", "..")):
+            raise JobValidationError(
+                "%s.source_job 不得含路徑成分：%s" % (where, source_job))
+        fname = pick.get("file")
+        if not _is_bare_filename(fname):
+            raise JobValidationError("%s.file 必須是裸檔名（不得含路徑）" % where)
+        if pick.get("ear_verified") is not True:
+            raise JobValidationError(
+                "%s.ear_verified 必須恰為 true（§7 人耳驗散件硬閘："
+                "散件須先過人耳才准組裝）" % where)
+        if not os.path.isdir(job_dir(source_job)):
+            raise JobValidationError(
+                "%s.source_job 目錄不存在：%s" % (where, source_job))
+        if not os.path.isfile(os.path.join(job_dir(source_job), fname)):
+            raise JobValidationError(
+                "%s 檔案不存在：%s/%s" % (where, source_job, fname))
+        normalized.append({"segment": segment, "source_job": source_job,
+                           "file": fname, "ear_verified": True})
+    return {"kind": KIND_ASSEMBLE, "picks": normalized, "gap_s": gap_s}
+
 def validate_job_payload(data):
-    """逐欄校驗任務單；不合規拋 JobValidationError，原因直接回給下單方。"""
+    """逐欄校驗任務單；不合規拋 JobValidationError，原因直接回給下單方。
+    v1.4：kind 缺省＝generation，舊單校驗路徑逐字不變；kind="assemble"
+    走 §12 組裝校驗（_validate_assemble_payload）；未知 kind 拒收。"""
     if not isinstance(data, dict):
         raise JobValidationError("任務單必須是 JSON 對象")
+
+    kind = data.get("kind", KIND_GENERATION)
+    if kind == KIND_ASSEMBLE:
+        return _validate_assemble_payload(data)
+    if kind != KIND_GENERATION:
+        raise JobValidationError(
+            'kind 只許 "%s"（缺省）或 "%s"，拒收：%r'
+            % (KIND_GENERATION, KIND_ASSEMBLE, kind))
 
     engine = data.get("engine")
     if engine not in (ENGINE_INDEXTTS, ENGINE_COSYVOICE):
@@ -307,14 +376,15 @@ def validate_job_payload(data):
             raise JobValidationError("segments[%d].text 超過 2000 字" % index)
         normalized.append({"id": seg_id, "text": text})
 
-    spec = {"engine": engine, "ref": ref, "duration_factor": factor,
+    spec = {"kind": KIND_GENERATION,
+            "engine": engine, "ref": ref, "duration_factor": factor,
             "throws": throws, "segments": normalized}
     spec.update(extra)
     return spec
 
 # ------------------------------------------------------------------ HTTP 服務與路由
 class ButlerHandler(BaseHTTPRequestHandler):
-    server_version = "VoiceButler/1.3"
+    server_version = "VoiceButler/1.4"
     timeout = 60
 
     def _send_json(self, status, obj):
@@ -344,7 +414,9 @@ class ButlerHandler(BaseHTTPRequestHandler):
             return
         path = unquote(urlparse(self.path).path)
         if path == "/health":
-            self._send_json(200, {"ok": True})
+            # Pi 盲審可選：版本欄由 server_version 派生，不另寫死第二份
+            self._send_json(200, {"ok": True,
+                                  "version": self.server_version.split("/", 1)[-1]})
             return
         if path == "/jobs":
             self._list_jobs()
@@ -441,9 +513,14 @@ class ButlerHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": exc.reason})
             return
         job = create_job(spec)
-        log("接單 job_id=%s engine=%s ref=%s 段數=%d 每段掷數=%d remote=%s"
-            % (job.job_id, spec["engine"], spec["ref"], len(spec["segments"]),
-               spec["throws"], self.client_address[0]))
+        if spec.get("kind") == KIND_ASSEMBLE:
+            log("接單 job_id=%s kind=assemble 段數=%d gap_s=%s remote=%s"
+                % (job.job_id, len(spec["picks"]), spec["gap_s"],
+                   self.client_address[0]))
+        else:
+            log("接單 job_id=%s engine=%s ref=%s 段數=%d 每段掷數=%d remote=%s"
+                % (job.job_id, spec["engine"], spec["ref"], len(spec["segments"]),
+                   spec["throws"], self.client_address[0]))
         self._send_json(200, {"job_id": job.job_id})
 
 # ------------------------------------------------------------------ HTTP 服務啟動
@@ -1567,6 +1644,233 @@ def execute_job(job):
                % (pass_ids or "無", doubt_ids or "無"))
     return finish(STATUS_DONE, None)
 
+# ------------------------------------------------------------------ 組裝交付（v1.4，§12）
+def run_assemble(job_id, spec, runlog):
+    """§12 組裝執行：逐檔以 wave 讀參數驗全單一致 → 幀原樣拼接、段間插
+    gap_s 秒靜音 → full.wav（宿主有 ffmpeg 才轉 full.mp3）＋
+    assemble_manifest.json。機械活：不碰 GPU、不停起任何容器、不記功耗牆；
+    零電平調整、零淡入淡出、零波形手術。
+    回傳 (manifest, None) 或 (None, 失敗原因)；失敗不出半成品 full.wav。"""
+    picks, gap_s = spec["picks"], spec["gap_s"]
+    out_dir = job_dir(job_id)
+
+    # 第一遍只讀參數：全單聲道／位寬／幀率一致性與總長上限先驗，全過才落成品
+    entries, ref_key, total_frames = [], None, 0
+    for index, pick in enumerate(picks):
+        src = os.path.join(job_dir(pick["source_job"]), pick["file"])
+        try:
+            with wave.open(src, "rb") as wf:
+                params = wf.getparams()
+                nframes = wf.getnframes()
+        except (wave.Error, OSError, EOFError) as exc:
+            return None, ("picks[%d] wav 無法解析（%s/%s）：%s"
+                          % (index, pick["source_job"], pick["file"], exc))
+        key = (params.nchannels, params.sampwidth, params.framerate)
+        if ref_key is None:
+            ref_key = key
+        elif key != ref_key:
+            return None, ("picks[%d] 格式與首檔不一致（聲道／位寬／幀率 %s 對 %s），"
+                          "整單判失敗、不出半成品" % (index, key, ref_key))
+        entries.append({"pick": pick, "path": src, "nframes": nframes})
+        total_frames += nframes
+    channels, sampwidth, framerate = ref_key
+    gap_frames = int(round(gap_s * framerate))
+    total_frames += gap_frames * (len(entries) - 1)
+    total_s = total_frames / float(framerate)
+    if total_s > ASSEMBLE_TOTAL_MAX_S:
+        return None, ("全本總長 %.1fs 超過上限 %ds（幀數計），整單判失敗"
+                      % (total_s, ASSEMBLE_TOTAL_MAX_S))
+    runlog.add("組裝參數驗畢：%d 段、%dHz／%d 聲道／%d 位元、段間靜音 %.2fs"
+               "（%d 幀）、全本 %d 幀（%.2fs）"
+               % (len(entries), framerate, channels, sampwidth * 8,
+                  gap_s, gap_frames, total_frames, total_s))
+
+    # 第二遍串流拼接：逐檔 readframes 幀原樣直寫，不經任何處理
+    # Pi 盲審應改：8-bit WAV 為無符號 PCM、數字零是 0x80 而非 0x00，靜音
+    # 字節須依位寬選（sampwidth == 1 用 0x80，其餘有符號 PCM 用 0x00），
+    # 否則 8-bit 單每段間會插入 -128 脈衝
+    silence = (b"\x80" if sampwidth == 1 else b"\x00") * (gap_frames * channels * sampwidth)
+    full_wav = os.path.join(out_dir, "full.wav")
+    seg_rows, offset = [], 0
+    try:
+        with wave.open(full_wav, "wb") as out:
+            out.setnchannels(channels)
+            out.setsampwidth(sampwidth)
+            out.setframerate(framerate)
+            frame_size = channels * sampwidth
+            for index, entry in enumerate(entries):
+                if index:
+                    if gap_frames > 0:   # Pi 盲審可選：gap 為 0 時不寫空靜音
+                        out.writeframesraw(silence)
+                    offset += gap_frames
+                start = offset
+                # v1.4 審計 F1：逐段累計實際寫入幀數，offset／duration 一律
+                # 以實際數計；實際數與第一遍檔頭宣稱幀數不符（來源檔截斷
+                # 或檔頭不實）即拋 wave.Error 走下方寫入失敗路徑——刪
+                # full.wav、整單 failed 並註明哪一段，不交清單不實的成品
+                seg_frames = 0
+                with wave.open(entry["path"], "rb") as wf:
+                    while True:
+                        chunk = wf.readframes(65536)
+                        if not chunk:
+                            break
+                        out.writeframesraw(chunk)
+                        seg_frames += len(chunk) // frame_size
+                if seg_frames != entry["nframes"]:
+                    raise wave.Error(
+                        "picks[%d]（%s）實際寫入幀數 %d 與檔頭宣稱 %d 不符，"
+                        "來源檔疑似截斷或檔頭不實"
+                        % (index, entry["pick"]["segment"], seg_frames,
+                           entry["nframes"]))
+                offset += seg_frames
+                pick = entry["pick"]
+                row = {"segment": pick["segment"],
+                       "source_job": pick["source_job"],
+                       "file": pick["file"], "ear_verified": True,
+                       "start_offset_s": round(start / float(framerate), 3),
+                       "duration_s": round(seg_frames / float(framerate), 3)}
+                seg_rows.append(row)
+                runlog.add("組裝 picks[%d] %s（%s/%s）：起點 %.3fs、長 %.3fs"
+                           % (index, row["segment"], row["source_job"],
+                              row["file"], row["start_offset_s"],
+                              row["duration_s"]))
+    except (wave.Error, OSError, EOFError) as exc:
+        try:
+            if os.path.isfile(full_wav):
+                os.remove(full_wav)   # 半成品不留（§12）
+        except OSError:
+            pass
+        return None, "組裝寫入失敗：%s" % exc
+    # 全本總數以第二遍實際寫入幀數為準（F1：與檔頭宣稱數分開，不被掩蓋）
+    actual_total_frames = offset
+    actual_total_s = actual_total_frames / float(framerate)
+    # Pi 盲審可選：第二遍實際總長複核——第一遍上限以檔頭幀數計，兩遍之間
+    # 來源檔若被外部改動上限可能失效；以實際寫入幀數再驗一次，超限即拋
+    # wave.Error 走既有失敗路徑（execute_assemble_job 清 full.wav、整單
+    # failed），不出成品
+    if actual_total_s > ASSEMBLE_TOTAL_MAX_S:
+        raise wave.Error(
+            "全本實際總長 %.1fs 超過上限 %ds（第二遍實際幀數複核），整單判失敗"
+            % (actual_total_s, ASSEMBLE_TOTAL_MAX_S))
+    runlog.add("full.wav 已寫出：%d 幀（%.2fs），幀原樣拼接、零處理"
+               % (actual_total_frames, actual_total_s))
+
+    # full.mp3：宿主有 ffmpeg 才轉（run_cmd 參數列表呼叫，禁 shell=True），
+    # 缺或轉敗只註明，full.wav 不受影響
+    mp3_made, mp3_note = False, None
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        mp3_note = "宿主無 ffmpeg，跳過 full.mp3 轉檔"
+        runlog.add(mp3_note)
+    else:
+        mp3_path = os.path.join(out_dir, "full.mp3")
+        code, _out, err = run_cmd([ffmpeg, "-y", "-v", "error", "-i", full_wav,
+                                   mp3_path], 600)
+        if code == 0 and os.path.isfile(mp3_path):
+            mp3_made = True
+            runlog.add("full.mp3 已轉出（ffmpeg）")
+        else:
+            # v1.4 審計 F3：轉檔失敗刪掉可能殘留的半成品 full.mp3，不留
+            # 可被取件端拿走的不完整檔
+            try:
+                if os.path.isfile(mp3_path):
+                    os.remove(mp3_path)
+            except OSError:
+                pass
+            mp3_note = ("ffmpeg 轉檔失敗（退出碼 %s）：%s"
+                        % (code, (err or "").strip()[:200]))
+            runlog.add(mp3_note + "；full.wav 不受影響")
+
+    manifest = {
+        "kind": KIND_ASSEMBLE,
+        "job_id": job_id,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "gap_s": gap_s,
+        "picks": seg_rows,
+        "total_frames": actual_total_frames,
+        "total_duration_s": round(actual_total_s, 3),
+        "sample_rate": framerate,
+        "channels": channels,
+        "sampwidth": sampwidth,
+        "outputs": ["full.wav"] + (["full.mp3"] if mp3_made else []),
+        "mp3_generated": mp3_made,
+    }
+    if mp3_note:
+        manifest["mp3_note"] = mp3_note
+    # manifest 原子寫（先 .tmp 再 os.replace，比照 write_results_json 紀律）
+    manifest_path = os.path.join(out_dir, "assemble_manifest.json")
+    tmp = manifest_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, manifest_path)
+    runlog.add("assemble_manifest.json 已寫出")
+    return manifest, None
+
+def execute_assemble_job(job):
+    """§12 組裝單主流程：run_assemble → results.json＋run_log.txt 落盤。
+    非生成單：不碰 GPU、不停起容器、不記功耗牆。失敗照既有慣例寫最小
+    payload 落檔並判 failed，不拋例外出 worker。"""
+    job_id, spec = job.job_id, job.spec
+    runlog = RunLog(job_id)
+    ensure_job_dir(job_id)
+    started = time.time()
+
+    def finish(status, error=None, manifest=None):
+        job.status, job.error = status, error
+        payload = {
+            "job_id": job_id, "kind": KIND_ASSEMBLE, "status": status,
+            "created_at": job.created_at,
+            "runtime_s": round(time.time() - started, 1),
+            "gap_s": spec["gap_s"],
+            "picks": spec["picks"],
+            "outputs": [],
+        }
+        if manifest is not None:
+            payload["outputs"] = manifest["outputs"]
+            payload["manifest"] = {
+                "total_duration_s": manifest["total_duration_s"],
+                "total_frames": manifest["total_frames"],
+                "sample_rate": manifest["sample_rate"],
+                "channels": manifest["channels"],
+                "sampwidth": manifest["sampwidth"],
+                "mp3_generated": manifest["mp3_generated"],
+                "segments": [{"segment": row["segment"],
+                              "start_offset_s": row["start_offset_s"],
+                              "duration_s": row["duration_s"]}
+                             for row in manifest["picks"]],
+            }
+        if error:
+            payload["error"] = error
+        write_results_json(job_id, payload)
+        runlog.save()
+        log("job=%s（assemble）結束 status=%s%s"
+            % (job_id, status, ("；原因：%s" % error) if error else ""))
+        return status
+
+    runlog.add("組裝單開始：%d 段、段間靜音 %.2fs（耳驗硬閘已於受理期驗畢，"
+               "本單不碰 GPU／容器／功耗牆）"
+               % (len(spec["picks"]), spec["gap_s"]))
+    try:
+        manifest, error = run_assemble(job_id, spec, runlog)
+    except Exception as exc:  # 組裝異常不許拋出 worker 線程
+        manifest, error = None, "組裝未預期異常：%r" % (exc,)
+    if error:
+        # v1.4 審計 F2（取改動小者：失敗路徑清理）：manifest 寫入等後段
+        # 異常可能留下「有 full.wav 卻判 failed」的半成品，判失敗前一律
+        # 清掉本 job 目錄的 full.wav／full.mp3，狀態與產出保持一致
+        for name in ("full.wav", "full.mp3"):
+            try:
+                leftover = os.path.join(job_dir(job_id), name)
+                if os.path.isfile(leftover):
+                    os.remove(leftover)
+            except OSError:
+                pass
+        runlog.add("組裝失敗：%s" % error)
+        return finish(STATUS_FAILED, error)
+    runlog.add("組裝完成：全本 %.2fs，產出 %s"
+               % (manifest["total_duration_s"], "、".join(manifest["outputs"])))
+    return finish(STATUS_DONE, None, manifest)
+
 # ------------------------------------------------------------------ 單任務佇列＋背景線程（§6）
 def worker_loop():
     """單任務佇列背景線程：FIFO 逐單執行；未預期錯誤記明並判失敗。"""
@@ -1579,7 +1883,10 @@ def worker_loop():
                 continue
             job.status = STATUS_RUNNING
             log("job=%s 開始執行（單任務背景線程）" % job_id)
-            execute_job(job)
+            if job.spec.get("kind") == KIND_ASSEMBLE:
+                execute_assemble_job(job)   # v1.4：組裝單走 §12 路，不碰 GPU
+            else:
+                execute_job(job)
         except Exception as exc:
             job = get_job(job_id)
             if job is not None:
@@ -1597,6 +1904,7 @@ def worker_loop():
                     if not os.path.exists(results_path):
                         write_results_json(job_id, {
                             "job_id": job_id, "status": STATUS_FAILED,
+                            "kind": job.spec.get("kind", KIND_GENERATION),
                             "created_at": job.created_at,
                             "engine": job.spec.get("engine"),
                             "ref": job.spec.get("ref"),

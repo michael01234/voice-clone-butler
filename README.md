@@ -17,6 +17,7 @@
   3. *人工初審*——只把初選件與存疑標記件送到人耳前。
 - **一輪三次＋自動補掷**：每段預設 3 掷；某段無候選時自動補掷，累計上限 6；被排除件留檔並註明原因，不刪檔。每件成品在 `results.json` 附 md5，同輸入的位元級重複件一眼可辨。
 - **單 worker 串行佇列**：一張卡一次只跑一單，狀態 `queued/running/done/failed` 可查；單任務總時限 3600 秒，逾時段標存疑、不判整單失敗。
+- **組裝交付（v1.4 新增）**：除生成單外還接 `kind="assemble"` 組裝單——把各段入選散件按 `picks` 順序幀原樣拼成全本，產出 `full.wav`（宿主有 ffmpeg 時另轉 `full.mp3`）與 `assemble_manifest.json`（逐段起點／時長留檔）。每件必須帶 `ear_verified: true`：**散件先過人耳才准組裝**，缺標記或非 true 者受理期即 400 拒收、不入隊——人耳驗散件這道關由流程約定變成機器硬閘。組裝是純機械活，不碰 GPU 與容器。
 
 ## 運行環境
 
@@ -38,11 +39,11 @@ sudo nohup python3 butler.py >> nohup.out 2>&1 &
 
 | 端點 | 說明 |
 |---|---|
-| `GET /health` | 200 `{"ok": true}`（仍需 X-Token） |
+| `GET /health` | 200 `{"ok": true, "version": "1.4"}`（仍需 X-Token） |
 | `POST /jobs` | 收任務單 JSON，回 `job_id`，背景執行 |
 | `GET /jobs` | 列各任務狀態 |
 | `GET /jobs/<id>` | 任務狀態＋`results.json` 內容 |
-| `GET /jobs/<id>/files/<name>` | 下載輸出檔（wav／results.json／run_log.txt），只許裸檔名 |
+| `GET /jobs/<id>/files/<name>` | 下載輸出檔（wav／mp3／results.json／run_log.txt／assemble_manifest.json），只許裸檔名 |
 
 每個請求必帶 `X-Token` 頭，值即 `token.txt` 內容。
 
@@ -62,6 +63,14 @@ CosyVoice（多帶指令與參考原文，音文配對）：
  "instruct_text": "請用溫柔親切的語氣說話，像輕聲跟老朋友講述自己的家鄉。",
  "prompt_text": "<參考聲的逐字原文>",
  "segments": [{"id": "seg01", "text": "梅江從山裡來，穿過這座城，向東去。"}]}
+```
+
+組裝（把各段已耳驗的入選件拼成全本；`gap_s` 為段間靜音秒數，選填）：
+
+```json
+{"kind": "assemble", "gap_s": 1.2,
+ "picks": [{"segment": "seg01", "source_job": "<來源任務 id>", "file": "seg01_t1.wav", "ear_verified": true},
+           {"segment": "seg02", "source_job": "<來源任務 id>", "file": "seg02_t3.wav", "ear_verified": true}]}
 ```
 
 ## 配置（環境變量）
