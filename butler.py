@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-butler.py — 訓練克隆聲音管家（SPEC v1.4：雙引擎＋採樣透傳＋②甲裁口徑＋組裝交付）
+butler.py — 訓練克隆聲音管家（SPEC v1.4：雙引擎＋採樣透傳＋②甲裁口徑＋組裝交付；v1.4.1：耳判 outbox）
 
 Z220 宿主機（fnOS，Debian 系，Python 3.11，僅標準庫）常駐小管家服務：
 接收任務單 → GPU 租戶輪換與生成 → 自動量測 → 出件自查（三級漏斗）→ 成品與報告回傳。
@@ -47,6 +47,7 @@ from urllib.parse import unquote, urlparse
 WORK_ROOT = os.environ.get("VOICE_BUTLER_WORK_ROOT", "/vol1/1000/ai/voicejobs")  # 工作根目錄（輸出／日誌／token）
 LOG_FILE = os.path.join(WORK_ROOT, "service.log")   # 服務日誌（附加寫，帶時間戳）
 TOKEN_FILE = os.path.join(WORK_ROOT, "token.txt")   # token 檔（權限 600）
+EARCHECK_DIR = os.environ.get("BUTLER_EARCHECK_DIR") or os.path.join(WORK_ROOT, "earcheck")  # v1.4.1 耳判 outbox 根目錄＝WORK_ROOT/earcheck（環境變量 BUTLER_EARCHECK_DIR 可覆蓋）
 BIND_ADDRESSES = tuple(a.strip() for a in os.environ.get("VOICE_BUTLER_BIND", "127.0.0.1").split(",") if a.strip())  # 預設只綁本機回環；要隔網下單，把自己的 Tailscale 位址加進 VOICE_BUTLER_BIND
 PORT = int(os.environ.get("VOICE_BUTLER_PORT", "8910"))
 INDEXTTS_DIR = os.environ.get("VOICE_BUTLER_INDEXTTS_DIR", "/vol1/1000/ai/indextts")             # 參考聲實檔與 runner 腳本所在
@@ -384,7 +385,7 @@ def validate_job_payload(data):
 
 # ------------------------------------------------------------------ HTTP 服務與路由
 class ButlerHandler(BaseHTTPRequestHandler):
-    server_version = "VoiceButler/1.4"
+    server_version = "VoiceButler/1.4.1"
     timeout = 60
 
     def _send_json(self, status, obj):
@@ -1054,7 +1055,9 @@ class RunLog:
             log("job=%s run_log.txt 寫入失敗" % self.job_id)
 
 def write_results_json(job_id, payload):
-    """results.json 原子寫入（先 .tmp 再 os.replace）。"""
+    """results.json 原子寫入（先 .tmp 再 os.replace）。回傳是否寫成
+    （v1.4.1 審計 F1 修訂：原設計吞 OSError 不回報，呼叫方無從知曉；
+    既有呼叫方不取回傳值，行為不變）。"""
     ensure_job_dir(job_id)
     path = os.path.join(job_dir(job_id), "results.json")
     tmp = path + ".tmp"
@@ -1062,8 +1065,105 @@ def write_results_json(job_id, payload):
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
+        return True
     except OSError as exc:
         log("job=%s results.json 寫入失敗：%s" % (job_id, exc))
+        return False
+
+# ------------------------------------------------------------------ 耳判 outbox（v1.4.1）
+EARCHECK_AUDIO_EXTS = (".wav", ".mp3")   # 鏡像的音檔出件副檔名（組裝單即 full.wav／full.mp3）
+
+def earcheck_mirror(job_id, payload, runlog):
+    """v1.4.1 耳判 outbox：done 單（generation 與 assemble 皆然）出件鏡像。
+    鏡像內容＝job 目錄內全部音檔出件（*.wav／*.mp3；組裝單即 full.wav／
+    full.mp3）＋ assemble_manifest.json（如有）＋最終版 results.json，逐份複製
+    到耳判目錄 EARCHECK_DIR/<job_id>/（根目錄預設 WORK_ROOT/earcheck，環境
+    變量 BUTLER_EARCHECK_DIR 可覆蓋）。
+    執行序：先複製音檔與 manifest → 把含 earcheck 欄（ok／dir／files；失敗
+    另含 error 摘要）的最終版 results.json 落盤 job 目錄 → 把同一份複製進耳判
+    目錄；該份複製失敗則補記 error、自 files 剔除並重寫最終版，使 job 目錄
+    最終版與 earcheck 欄始終如實。
+    回傳 earcheck 欄 dict。全程只做複製與寫檔（僅標準庫）；任何失敗只記錄
+    於該欄與 run_log 一行，不外溢、不改 job 狀態、不動既有產出。"""
+    info = {"ok": False, "dir": "", "files": []}
+    problems = []
+    mirrored = []
+    # 審計 F2/F3 修訂：job_id 先驗型別與裸名，合格才構造 dir 並落盤；
+    # 不合格直接記失敗返回——不寫 results.json、不建任何目錄（原 except
+    # 分支以未驗證 job_id 回寫 results.json，可寫出 WORK_ROOT 之外）。
+    if not isinstance(job_id, str) or not _is_bare_filename(job_id):
+        info["error"] = "job id 非裸名，拒絕鏡像：%r" % (job_id,)
+        payload["earcheck"] = info
+        runlog.add("耳判 outbox 鏡像未全成：%s（job 狀態與既有產出不受影響）"
+                   % info["error"])
+        return info
+    info["dir"] = os.path.join(EARCHECK_DIR, job_id)
+    try:
+        if os.path.basename(info["dir"]) != job_id:
+            raise OSError("job id 非裸名，拒絕鏡像：%r" % job_id)
+        src_dir = job_dir(job_id)
+        if not os.path.isdir(src_dir):
+            raise OSError("job 目錄不存在：%s" % src_dir)
+        os.makedirs(info["dir"], exist_ok=True)
+        for name in sorted(os.listdir(src_dir)):
+            if not name.endswith(EARCHECK_AUDIO_EXTS) \
+                    and name != "assemble_manifest.json":
+                continue
+            if not _is_bare_filename(name):
+                continue
+            try:
+                shutil.copy2(os.path.join(src_dir, name),
+                             os.path.join(info["dir"], name))
+                mirrored.append(name)
+            except OSError as exc:
+                problems.append("複製 %s 失敗：%s" % (name, exc))
+        info["files"] = mirrored + ["results.json"]
+        info["ok"] = not problems   # 音檔全成先記 ok；results.json 複製若敗於下方改記
+        if problems:
+            info["error"] = "；".join(problems)[:400]
+        payload["earcheck"] = info
+        # 審計 F1 修訂：首寫成敗須可見——寫失敗即視同 results.json 未入鏡，
+        # 不複製 job 目錄裡可能過時的舊版（如 status=running 進度版）。
+        if not write_results_json(job_id, payload):
+            problems.append("results.json 首寫失敗，未複製入耳判目錄")
+            info["ok"] = False
+            info["files"] = list(mirrored)
+            info["error"] = "；".join(problems)[:400]
+            write_results_json(job_id, payload)   # 補記失敗後重寫最終版（成敗不論）
+        else:
+            try:
+                shutil.copy2(os.path.join(src_dir, "results.json"),
+                             os.path.join(info["dir"], "results.json"))
+            except OSError as exc:
+                problems.append("複製 results.json 失敗：%s" % exc)
+                info["ok"] = False
+                info["files"] = [n for n in info["files"] if n != "results.json"]
+                info["error"] = "；".join(problems)[:400]
+                write_results_json(job_id, payload)   # 補記失敗後重寫最終版
+    except Exception as exc:   # 鏡像異常不得外溢改 job 狀態（v1.4.1 紀律），僅記錄
+        info["ok"] = False
+        # 審計 F4 修訂：files 按耳判目錄實況重算，已落盤者如實申報
+        landed = list(mirrored)
+        try:
+            if os.path.isfile(os.path.join(info["dir"], "results.json")):
+                landed.append("results.json")
+        except Exception:
+            pass
+        info["files"] = landed
+        info["error"] = "；".join(
+            problems + ["耳判鏡像未完成：%r" % (exc,)])[:400]
+        payload["earcheck"] = info
+        try:
+            write_results_json(job_id, payload)
+        except Exception:
+            pass
+    if info["ok"]:
+        runlog.add("耳判 outbox 鏡像完成：%s（%d 檔）"
+                   % (info["dir"], len(info["files"])))
+    else:
+        runlog.add("耳判 outbox 鏡像未全成：%s（job 狀態與既有產出不受影響）"
+                   % (info.get("error") or "未知原因"))
+    return info
 
 # ------------------------------------------------------------------ 三級自查漏斗常量（§7）
 import difflib
@@ -1536,8 +1636,13 @@ def execute_job(job):
 
     def finish(status, error=None):
         job.status, job.error = status, error
-        write_results_json(job_id, build_results_payload(
-            job, spec, seg_state, status, error, started))
+        payload = build_results_payload(job, spec, seg_state, status, error, started)
+        if status == STATUS_DONE:
+            # v1.4.1 耳判 outbox：done 單出件鏡像到耳判目錄；earcheck_mirror 自行
+            # 落盤含 earcheck 欄的最終版 results.json（鏡像失敗不影響 job 狀態）。
+            earcheck_mirror(job_id, payload, runlog)
+        else:
+            write_results_json(job_id, payload)
         runlog.save()
         log("job=%s 結束 status=%s%s" % (job_id, status,
                                          ("；原因：%s" % error) if error else ""))
@@ -1841,7 +1946,13 @@ def execute_assemble_job(job):
             }
         if error:
             payload["error"] = error
-        write_results_json(job_id, payload)
+        if status == STATUS_DONE:
+            # v1.4.1 耳判 outbox：組裝成品（full.wav／full.mp3、manifest、
+            # results.json）鏡像到耳判目錄；earcheck_mirror 自行落盤含 earcheck
+            # 欄的最終版 results.json（鏡像失敗不影響 job 狀態）。
+            earcheck_mirror(job_id, payload, runlog)
+        else:
+            write_results_json(job_id, payload)
         runlog.save()
         log("job=%s（assemble）結束 status=%s%s"
             % (job_id, status, ("；原因：%s" % error) if error else ""))
