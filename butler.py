@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-butler.py — 訓練克隆聲音管家（SPEC v1.1：IndexTTS＋CosyVoice 雙引擎）
+butler.py — 訓練克隆聲音管家（SPEC v1.3：雙引擎＋採樣透傳＋②甲裁口徑）
 
 Z220 宿主機（fnOS，Debian 系，Python 3.11，僅標準庫）常駐小管家服務：
 接收任務單 → GPU 租戶輪換與生成 → 自動量測 → 出件自查（三級漏斗）→ 成品與報告回傳。
@@ -191,6 +191,32 @@ def _is_bare_filename(name):
     return (isinstance(name, str) and name not in ("", ".", "..")
             and "/" not in name and "\\" not in name and "\x00" not in name)
 
+SAMPLING_RANGES = {  # v1.2：indextts 採樣透傳白名單（鍵名對齊 infer 的 generation_kwargs）
+    "temperature": (0.05, 2.0), "top_p": (0.05, 1.0),
+    "top_k": (1, 200), "repetition_penalty": (0.5, 20.0)}
+
+def _validate_sampling(raw):
+    """校驗可選 sampling 欄：只許四鍵、逐鍵型別與範圍；回傳正規化 dict
+    （未帶欄或空 dict 回空 dict＝不覆寫、沿用模型內部默認）。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise JobValidationError("sampling 必須是對象（只許 temperature／top_p／top_k／repetition_penalty 四鍵）")
+    out = {}
+    for key, value in raw.items():
+        if key not in SAMPLING_RANGES:
+            raise JobValidationError("sampling 不許帶白名單外鍵：%s" % key)
+        lo, hi = SAMPLING_RANGES[key]
+        if key == "top_k":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise JobValidationError("sampling.top_k 必須是整數")
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise JobValidationError("sampling.%s 必須是數字" % key)
+        if not (lo <= value <= hi):
+            raise JobValidationError("sampling.%s 超出 %s–%s，拒收" % (key, lo, hi))
+        out[key] = int(value) if key == "top_k" else float(value)
+    return out
+
 def _resolve_cos_ref(ref):
     """cos 單參考聲解析：按 COS_REF_DIRS 序找實檔，回傳全路徑或 None。"""
     for base in COS_REF_DIRS:
@@ -222,7 +248,12 @@ def validate_job_payload(data):
         if not (DURATION_FACTOR_MIN <= factor <= DURATION_FACTOR_MAX):
             raise JobValidationError("duration_factor 超出 0.5–2.0，拒收")
         factor = float(factor)
+        sampling = _validate_sampling(data.get("sampling"))
+        if sampling:
+            extra["sampling"] = sampling
     else:
+        if data.get("sampling") is not None:
+            raise JobValidationError("sampling 僅 indextts 單適用，cosyvoice 單拒收此欄")
         ref_path = _resolve_cos_ref(ref)
         if ref_path is None:
             raise JobValidationError(
@@ -283,7 +314,7 @@ def validate_job_payload(data):
 
 # ------------------------------------------------------------------ HTTP 服務與路由
 class ButlerHandler(BaseHTTPRequestHandler):
-    server_version = "VoiceButler/1.1"
+    server_version = "VoiceButler/1.3"
     timeout = 60
 
     def _send_json(self, status, obj):
@@ -628,7 +659,8 @@ def main():
         try:
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             tts.infer(item["ref"], item["text"], out_path, "ZH",
-                      duration_factor=item["df"])
+                      duration_factor=item["df"],
+                      **item.get("sampling") or {})
             ok += 1
             print("ITEM_OK " + out_path, flush=True)
         except Exception as exc:
@@ -665,10 +697,14 @@ def run_generation(job_id, spec, plan, runlog, remaining_s):
             "out": os.path.join(CONTAINER_OUT_DIR, job_id,
                                 "%s_t%d.wav" % (seg_id, throw_no)),
             "df": spec["duration_factor"],
+            "sampling": spec.get("sampling") or {},
         })
     script_c, items_c = write_runner(job_id, items)
     runlog.add("runner 已寫進宿主機 indextts 目錄（容器路徑 %s；%d 掷項）"
                % (script_c, len(items)))
+    runlog.add("採樣設定：%s" % (("覆寫 %s" % spec["sampling"])
+                                 if spec.get("sampling")
+                                 else "模型內部默認（未覆寫）"))
     # Pi 盲審修復⑤（2026-12-01）：時限隨任務剩餘時間收縮並設獨立硬上限，
     # 不再以 max(60, remaining) 在剩餘甚多時頂到近總時限。
     timeout = int(min(GENERATION_TIMEOUT_CAP_S, max(1, remaining_s)))
@@ -963,6 +999,8 @@ TRUNCATION_MIN_RATIO = 0.55    # 語音時長低於換算期望 55% 判異常截
 PHRASE_GAP_MIN = 0.10          # 短語切分用靜默下限（秒）
 PHRASE_GAP_FLOOR = 0.05        # 內部靜默段收集下限（秒）
 BOUNDARY_PUNCT = "。！？；，、：!?;,\n"
+ALIGN_HARD_COVERAGE_MIN = 0.5  # v1.3 甲裁：②僅在 ASR 回讀覆蓋台本不足此比
+                               # 例時以「整段缺失／截斷類硬傷」排除
 PHRASE_SPLIT_RE = re.compile(r"[，,。！？；!?;\n、]")
 HANZI_RE = re.compile(r"[\u3400-\u9fffA-Za-z0-9]")
 
@@ -1200,10 +1238,14 @@ def asr_transcribe(path, runlog, timeout=ASR_TIMEOUT_S):
 
 
 def classify_segment(seg):
-    """§7 三級漏斗（單段）：① 硬缺陷 → ② 文本對齊（多掷互校）→ ③ 流暢度。
+    """§7 三級漏斗（單段）：① 硬缺陷 → ② 文本對齊 → ③ 流暢度。
     排除者留檔註明原因；存疑者標「存疑」送判，不排除。
-    2026-12-02 定版校準：非句界靜默斷口改判①存疑（附位置送耳判）；
-    ②單字／數字詞差異改存疑（ASR 系統性偏差，不單憑定罪）。"""
+    2026-12-02 定版校準：非句界靜默斷口改判①存疑（附位置送耳判）。
+    2026-12-02 甲裁（v1.3）：②文字對齊差異全面降存疑送耳判——ASR 對
+    稀有詞／同音字／數字有一致性錯寫，多掷互校會把 ASR 的錯坐實成
+    模型的錯（第 3 輪 seg03「正十一」、seg05「濠三百」各 9 掷全滅
+    為證）；②排除權只保留整段缺失／截斷類硬傷（ASR 回讀覆蓋台本
+    不足 ALIGN_HARD_COVERAGE_MIN）。"""
     verdicts = {}
     transcripts = seg["transcripts"]
     for entry in seg["entries"]:
@@ -1222,17 +1264,21 @@ def classify_segment(seg):
             continue
         pieces = align_missing_pieces(seg["script_norm"], norm)
         if pieces:
-            reals = [p for p in pieces
-                     if not _soft_piece(p)
-                     and cross_check_piece(p, name, transcripts) == "real"]
-            if reals:
-                verdicts[name] = {"level": "②", "kind": "excluded",
-                                  "reason": "整字缺失／普通詞差異（多掷互校一致缺失，"
-                                            "判錯排除）：" + "、".join(reals)}
+            # v1.3 甲裁：片級文字差異一律存疑；僅當 ASR 回讀覆蓋台本
+            # 不足半數（整段缺失／截斷類硬傷）才保留②排除。
+            missing_chars = sum(len(p) for p in pieces)
+            coverage = 1.0 - missing_chars / max(1, len(seg["script_norm"]))
+            if coverage < ALIGN_HARD_COVERAGE_MIN:
+                verdicts[name] = {
+                    "level": "②", "kind": "excluded",
+                    "reason": "整段缺失／截斷類硬傷：ASR 回讀僅覆蓋約 %d%% "
+                              "台本（缺失片：%s），判排除"
+                              % (round(coverage * 100),
+                                 "、".join(pieces[:4]))}
             else:
-                note = ("②存疑：ASR 差異經多掷互校仍存疑（單字／數字詞差異"
-                        "屬 ASR 系統性偏差，稀有專名亦不單憑 ASR 定罪，"
-                        "送判不排除）：" + "、".join(pieces))
+                note = ("②存疑：ASR 文字對齊差異（依甲裁：文字差異一律"
+                        "存疑送耳判，②僅排除整段缺失／截斷類硬傷）："
+                        + "、".join(pieces))
                 if gap_note:
                     note = gap_note + "；" + note
                 verdicts[name] = {"level": "②", "kind": "doubt", "reason": note}
@@ -1308,6 +1354,9 @@ def build_results_payload(job, spec, seg_state, status, error, started):
         payload["speed"] = spec.get("speed")
         payload["instruct_text"] = spec.get("instruct_text")
         payload["prompt_text"] = spec.get("prompt_text")
+    if spec.get("sampling"):
+        # v1.2：Index 採樣覆寫隨件留檔；未覆寫時不加欄（＝模型內部默認）。
+        payload["sampling"] = spec["sampling"]
     if error:
         payload["error"] = error
     return payload
