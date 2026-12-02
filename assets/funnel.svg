@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="250" viewBox="0 0 880 250" font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <rect x="0" y="0" width="880" height="250" rx="12" fill="#0d1117"/>
+  <text x="36" y="48" font-size="21" fill="#e6edf3" font-weight="600">一輪實況 · One real run — CosyVoice 試跑 job-20261202-070810（386 秒，全程無人手）</text>
+
+  <rect x="36" y="72" width="180" height="66" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="126" y="100" font-size="17" fill="#e6edf3" text-anchor="middle">下單 2 段 × 3 掷</text>
+  <text x="126" y="124" font-size="13" fill="#8b949e" text-anchor="middle">submit · 6 takes</text>
+
+  <text x="228" y="112" font-size="20" fill="#8b949e">→</text>
+
+  <rect x="252" y="72" width="180" height="66" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="342" y="100" font-size="17" fill="#e6edf3" text-anchor="middle">自查全滅一段</text>
+  <text x="342" y="124" font-size="13" fill="#8b949e" text-anchor="middle">QC kills all 3</text>
+
+  <text x="444" y="112" font-size="20" fill="#8b949e">→</text>
+
+  <rect x="468" y="72" width="180" height="66" rx="8" fill="#161b22" stroke="#bc8cff"/>
+  <text x="558" y="100" font-size="17" fill="#e6edf3" text-anchor="middle">自動補掷 ＋3</text>
+  <text x="558" y="124" font-size="13" fill="#8b949e" text-anchor="middle">auto re-roll</text>
+
+  <text x="660" y="112" font-size="20" fill="#8b949e">→</text>
+
+  <rect x="684" y="72" width="160" height="66" rx="8" fill="#161b22" stroke="#3fb950"/>
+  <text x="764" y="100" font-size="17" fill="#e6edf3" text-anchor="middle">救回 · 送耳判</text>
+  <text x="764" y="124" font-size="13" fill="#8b949e" text-anchor="middle">survivors → human ear</text>
+
+  <text x="36" y="182" font-size="15" fill="#c9d1d9">三級漏斗：管家自查排除 → agent 初選 → 人工初審。被殺的件留檔註明原因，不刪。</text>
+  <text x="36" y="212" font-size="15" fill="#c9d1d9">md5 驗明：兩段各 6 件、指紋全異 — 同輸入的位元級重複件，一眼可辨。</text>
+</svg>

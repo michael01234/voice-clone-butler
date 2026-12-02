@@ -4,6 +4,8 @@
 
 一個跑在自有 GPU 主機上的常駐小管家：控制器（人或 agent）隔網下任務單，它自己辦完「輪換租戶 → 生成 → 量測 → 出件自查 → 回件」全程，耳朵只聽過關件。
 
+![一輪實況](assets/funnel.svg)
+
 ## 它做什麼
 
 - **雙引擎**：IndexTTS 2.5（容器內 runner 直調 `infer`）、CosyVoice 3（走其 HTTP 服務口，instruct 模式、音文配對）。
